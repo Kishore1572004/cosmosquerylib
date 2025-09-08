@@ -1,0 +1,27 @@
+[
+  {
+    "eventName": "Future of Work Forum",
+    "targetAttendance": 150,
+    "eventStatus": "Active"
+  },
+  {
+    "eventName": "Developer Day: Cloud Native",
+    "targetAttendance": 280,
+    "eventStatus": "Active"
+  },
+  {
+    "eventName": "Cloud AI Summit",
+    "targetAttendance": 550,
+    "eventStatus": "Active"
+  },
+  {
+    "eventName": "Cybersecurity Briefing",
+    "targetAttendance": 170,
+    "eventStatus": "Active"
+  },
+  {
+    "eventName": "Public Codefest",
+    "targetAttendance": 200,
+    "eventStatus": "Active"
+  }
+]

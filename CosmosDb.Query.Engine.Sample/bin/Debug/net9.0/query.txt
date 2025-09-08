@@ -1,0 +1,10 @@
+SELECT
+    c.eventName,
+    c.targetAttendance,
+    c.eventStatus
+FROM c IN emc.global
+WHERE
+    c.eventStatus = "Active"
+    AND c.targetAttendance >= 150
+ORDER BY
+    c.targetAttendance DESC
