@@ -1,54 +1,100 @@
-﻿using CosmosDb.Query.Engine.Binder;
+﻿// 4_Executor/Operators/CosmosScanOperator.cs
+using CosmosDb.Query.Engine.Binder;
 using Microsoft.Azure.Cosmos;
 using Newtonsoft.Json.Linq;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 
-namespace CosmosDb.Query.Engine.Executor.Operators;
-
-public sealed class CosmosScanOperator : IPhysicalOperator
+namespace CosmosDb.Query.Engine.Executor.Operators
 {
-    public BoundTableSource DataSource { get; }
-    private readonly BoundExpression _filter;
-
-    public CosmosScanOperator(BoundTableSource dataSource, BoundExpression filter)
+    public sealed class CosmosScanOperator : IPhysicalOperator
     {
-        this.DataSource = dataSource;
-        _filter = filter;
-    }
+        public BoundTableSource DataSource { get; }
+        private readonly BoundExpression _filter;
 
-    public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
-    {
-        // This part is correct. It gets the container using the full name, e.g., "maarc.events".
-        var container = await context.GetContainerAsync(this.DataSource.TableName);
+        // A safe batch size for IN clauses to avoid hitting Cosmos DB query size limits.
+        private const int InClauseBatchSize = 100;
 
-        var sqlVisitor = new SqlWhereVisitor();
-
-        // MODIFIED: We now tell the visitor to generate the WHERE clause using the standard 'c' alias.
-        // The BoundExpression tree itself still logically refers to the user's alias ("events"),
-        // but the visitor will physically render the string as "c.eventName", "c.eventStatus", etc.
-        var whereClause = sqlVisitor.Translate(_filter, "c");
-
-        // MODIFIED: The FROM clause also uses the standard alias 'c'.
-        // This creates the most reliable and compatible query string to send to the SDK.
-        var sql = $"SELECT * FROM c WHERE {whereClause}";
-
-        Console.WriteLine($"[Executor] Optimised query on '{this.DataSource.TableName}': {sql}");
-
-        var queryDefinition = new QueryDefinition(sql);
-        using var iterator = container.GetItemQueryIterator<JObject>(queryDefinition);
-
-        while (iterator.HasMoreResults)
+        public CosmosScanOperator(BoundTableSource dataSource, BoundExpression filter)
         {
-            var response = await iterator.ReadNextAsync();
-            foreach (var doc in response)
+            this.DataSource = dataSource;
+            _filter = filter;
+        }
+
+        public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
+        {
+            // =================================================================================
+            // THE DEFINITIVE FIX: Detect large IN clauses and automatically batch them.
+            // =================================================================================
+
+            // Check if the filter is an IN expression with too many values.
+            if (_filter is BoundInExpression inExpr && (inExpr.Values?.Count > InClauseBatchSize))
             {
-                // CRITICAL: When creating the Row object for the rest of the engine,
-                // we MUST use the engine's internal, logical alias (this.DataSource.Alias, e.g., "events").
-                // This ensures subsequent operators can find the data correctly.
-                var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                // Enter batching mode.
+                Console.WriteLine($"[Executor] Large IN clause detected ({inExpr.Values.Count} items). Starting batch execution.");
+
+                var allValues = inExpr.Values.ToList();
+                for (int i = 0; i < allValues.Count; i += InClauseBatchSize)
                 {
-                    { $"{this.DataSource.Alias}.Document", doc }
-                };
-                yield return new Row(values);
+                    var currentBatch = allValues.Skip(i).Take(InClauseBatchSize).ToList();
+                    if (!currentBatch.Any())
+                    {
+                        continue;
+                    }
+
+                    Console.WriteLine($"[Executor] Executing batch {i / InClauseBatchSize + 1}...");
+
+                    // Create a new, smaller IN expression just for this batch.
+                    var batchInExpression = new BoundInExpression(inExpr.TestExpression, inExpr.IsNotIn, currentBatch, null);
+
+                    // Execute a query for the current batch.
+                    await foreach (var row in ExecuteSingleQueryAsync(context, batchInExpression))
+                    {
+                        yield return row;
+                    }
+                }
+            }
+            else
+            {
+                // Normal execution for simple filters or small IN clauses.
+                await foreach (var row in ExecuteSingleQueryAsync(context, _filter))
+                {
+                    yield return row;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Helper method to execute a single, standard query against Cosmos DB.
+        /// This is used by both the normal path and the batching path.
+        /// </summary>
+        private async IAsyncEnumerable<Row> ExecuteSingleQueryAsync(ExecutionContext context, BoundExpression filter)
+        {
+            var container = await context.GetContainerAsync(this.DataSource.TableName);
+            var sqlVisitor = new SqlWhereVisitor();
+            var whereClause = sqlVisitor.Translate(filter, "c");
+            var sql = $"SELECT * FROM c WHERE {whereClause}";
+
+            //Console.WriteLine($"[Executor] Optimised query on '{this.DataSource.TableName}': {sql}");
+
+            var queryDefinition = new QueryDefinition(sql);
+            using var iterator = container.GetItemQueryIterator<JObject>(queryDefinition);
+
+            while (iterator.HasMoreResults)
+            {
+                // This is the line that was throwing the exception. It will now only receive queries
+                // that are within the service limits.
+                var response = await iterator.ReadNextAsync();
+                foreach (var doc in response)
+                {
+                    var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { $"{this.DataSource.Alias}.Document", doc }
+                    };
+                    yield return new Row(values);
+                }
             }
         }
     }

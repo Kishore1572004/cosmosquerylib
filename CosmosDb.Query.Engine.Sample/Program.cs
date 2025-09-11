@@ -46,7 +46,7 @@ try
 
     // MODIFIED: Removed .ToListAsync(). We now await the Task<JToken> directly.
     var results = await client.ExecuteQueryAsync(sql);
-
+       
     stopwatch.Stop();
 
     Console.WriteLine("Result:");

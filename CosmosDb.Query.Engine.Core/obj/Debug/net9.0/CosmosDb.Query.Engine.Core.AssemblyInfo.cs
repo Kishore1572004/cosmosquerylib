@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("CosmosDb.Query.Engine.Core")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+03d479259f926bd857b9a88dd45ebc2dde86c839")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ec914cf7bdbca41aeb2b124dde20ec1d78636357")]
 [assembly: System.Reflection.AssemblyProductAttribute("CosmosDb.Query.Engine.Core")]
 [assembly: System.Reflection.AssemblyTitleAttribute("CosmosDb.Query.Engine.Core")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

@@ -1,97 +1,93 @@
 ﻿using CosmosDb.Query.Engine.Binder;
 using CosmosDb.Query.Engine.Common;
 using CosmosDb.Query.Engine.Parser;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Linq;
+using System.Threading.Tasks;
+using System;
 
-namespace CosmosDb.Query.Engine.Executor.Operators;
-
-public sealed class HashJoinOperator : IPhysicalOperator
+namespace CosmosDb.Query.Engine.Executor.Operators
 {
-    private readonly IPhysicalOperator _left;
-    private readonly IPhysicalOperator _right;
-    private readonly BoundStandardJoin _join;
-
-    public HashJoinOperator(IPhysicalOperator left, IPhysicalOperator right, BoundStandardJoin join)
+    public sealed class HashJoinOperator : IPhysicalOperator
     {
-        _left = left;
-        _right = right;
-        _join = join;
-    }
+        private readonly IPhysicalOperator _left;
+        private readonly IPhysicalOperator _right;
+        private readonly BoundStandardJoin _join;
 
-    private class CaseInsensitiveObjectComparer : IEqualityComparer<object>
-    {
-        public new bool Equals(object x, object y)
+        public HashJoinOperator(IPhysicalOperator left, IPhysicalOperator right, BoundStandardJoin join)
         {
-            if (x is string s1 && y is string s2)
+            _left = left;
+            _right = right;
+            _join = join;
+        }
+
+        // A robust key comparer that uses the central TypeSafeComparer for equality.
+        private class RobustKeyComparer : IEqualityComparer<object>
+        {
+            public new bool Equals(object? x, object? y)
             {
-                return StringComparer.OrdinalIgnoreCase.Equals(s1, s2);
+                return TypeSafeComparer.Equals(x, y);
             }
-            return EqualityComparer<object>.Default.Equals(x, y);
-        }
 
-        public int GetHashCode([DisallowNull] object obj)
-        {
-            if (obj is string s)
+            public int GetHashCode([DisallowNull] object obj)
             {
-                return StringComparer.OrdinalIgnoreCase.GetHashCode(s);
-            }
-            return EqualityComparer<object>.Default.GetHashCode(obj);
-        }
-    }
-
-    public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
-    {
-        var probeInput = _left;
-        var buildInput = _right;
-        var joinType = _join.JoinType;
-
-        if (joinType.Equals("RIGHT", StringComparison.OrdinalIgnoreCase))
-        {
-            probeInput = _right;
-            buildInput = _left;
-            joinType = "LEFT";
-        }
-
-        var (probeKeySelector, buildKeySelector) = FindPrimaryJoinKeys(_join.OnExpression, _join.DataSource.Alias);
-
-        // The comparer handles case-insensitivity for string keys
-        var hashTable = new Dictionary<object, List<Row>>(new CaseInsensitiveObjectComparer());
-
-        // BUILD PHASE
-        await foreach (var buildRow in buildInput.ExecuteAsync(context))
-        {
-            var evaluator = new ExpressionEvaluator(buildRow, context);
-            var rawKey = await evaluator.EvaluateAsync(buildKeySelector);
-
-            if (rawKey != null)
-            {
-                // MODIFIED: Normalize the key to a string to handle type mismatches (e.g., long vs. string).
-                var key = rawKey.ToString();
-                if (!hashTable.TryGetValue(key, out var list))
+                // Normalize numbers to their decimal representation for a consistent hash code.
+                if (decimal.TryParse(obj.ToString(), out var dec))
                 {
-                    hashTable[key] = list = new List<Row>();
+                    return dec.GetHashCode();
                 }
-                list.Add(buildRow);
+                // Fallback for non-numeric types (e.g., strings).
+                return obj.ToString()?.GetHashCode() ?? 0;
             }
         }
 
-        if (!hashTable.Any() && joinType.Equals("INNER", StringComparison.OrdinalIgnoreCase))
+        public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
         {
-            yield break;
-        }
+            var probeInput = _left;
+            var buildInput = _right;
+            var joinType = _join.JoinType;
 
-        // PROBE PHASE
-        await foreach (var probeRow in probeInput.ExecuteAsync(context))
-        {
-            var probeEvaluator = new ExpressionEvaluator(probeRow, context);
-            var rawKey = await probeEvaluator.EvaluateAsync(probeKeySelector);
-            bool wasMatched = false;
-
-            if (rawKey != null)
+            if (joinType.Equals("RIGHT", StringComparison.OrdinalIgnoreCase))
             {
-                // MODIFIED: Also normalize the probe key to ensure it matches the normalized build keys.
-                var key = rawKey.ToString();
-                if (hashTable.TryGetValue(key, out var matchedRows))
+                probeInput = _right;
+                buildInput = _left;
+                joinType = "LEFT";
+            }
+
+            var (probeKeySelector, buildKeySelector) = FindPrimaryJoinKeys(_join.OnExpression, _join.DataSource.Alias);
+            var hashTable = new Dictionary<object, List<Row>>(new RobustKeyComparer());
+
+            // BUILD PHASE: Create a hash table from the right-hand side of the join.
+            await foreach (var buildRow in buildInput.ExecuteAsync(context))
+            {
+                var evaluator = new ExpressionEvaluator(buildRow, context);
+                var key = await evaluator.EvaluateAsync(buildKeySelector);
+
+                if (key != null)
+                {
+                    if (!hashTable.TryGetValue(key, out var list))
+                    {
+                        list = new List<Row>();
+                        hashTable[key] = list;
+                    }
+                    list.Add(buildRow);
+                }
+            }
+
+            if (!hashTable.Any() && joinType.Equals("INNER", StringComparison.OrdinalIgnoreCase))
+            {
+                yield break;
+            }
+
+            // PROBE PHASE: Iterate through the left-hand side and find matches in the hash table.
+            await foreach (var probeRow in probeInput.ExecuteAsync(context))
+            {
+                var probeEvaluator = new ExpressionEvaluator(probeRow, context);
+                var key = await probeEvaluator.EvaluateAsync(probeKeySelector);
+                bool wasMatched = false;
+
+                if (key != null && hashTable.TryGetValue(key, out var matchedRows))
                 {
                     foreach (var buildRow in matchedRows)
                     {
@@ -100,41 +96,65 @@ public sealed class HashJoinOperator : IPhysicalOperator
                             : probeRow.MergeWith(buildRow);
 
                         var onClauseEvaluator = new ExpressionEvaluator(mergedRow, context);
-                        if (await onClauseEvaluator.EvaluateAsync(_join.OnExpression) is true)
+                        if (_join.OnExpression == null || await onClauseEvaluator.EvaluateAsync(_join.OnExpression) is true)
                         {
                             wasMatched = true;
                             yield return mergedRow;
                         }
                     }
                 }
-            }
 
-            if (!wasMatched && joinType.Equals("LEFT", StringComparison.OrdinalIgnoreCase))
-            {
-                yield return probeRow.MergeWith(new Row());
+                if (!wasMatched && joinType.Equals("LEFT", StringComparison.OrdinalIgnoreCase))
+                {
+                    yield return probeRow.MergeWith(new Row());
+                }
             }
         }
-    }
 
-    private (BoundColumnExpression ProbeKey, BoundColumnExpression BuildKey) FindPrimaryJoinKeys(BoundExpression expression, string buildAlias)
-    {
-        if (expression is BoundBinaryExpression binaryExpr)
+        // Helper to find the base data source of a (potentially nested) expression.
+        private BoundDataSource? GetDataSource(BoundExpression? expression)
         {
-            if (binaryExpr.Operator == TokenType.Equals &&
-                binaryExpr.Left is BoundColumnExpression col1 &&
-                binaryExpr.Right is BoundColumnExpression col2)
+            BoundExpression? current = expression;
+            while (current is BoundMemberAccessExpression memberAccess)
             {
-                if (col1.DataSource.Alias.Equals(buildAlias, StringComparison.OrdinalIgnoreCase)) { return (col2, col1); }
-                if (col2.DataSource.Alias.Equals(buildAlias, StringComparison.OrdinalIgnoreCase)) { return (col1, col2); }
+                current = memberAccess.Source;
             }
-
-            if (binaryExpr.Operator == TokenType.KeywordAnd)
-            {
-                try { return FindPrimaryJoinKeys(binaryExpr.Left, buildAlias); }
-                catch (QueryEngineException) { return FindPrimaryJoinKeys(binaryExpr.Right, buildAlias); }
-            }
+            return (current as BoundColumnExpression)?.DataSource;
         }
 
-        throw new QueryEngineException("The JOIN ON clause must contain at least one simple equality comparison (e.g., tableA.id = tableB.id) that can be used for a hash join.");
+        // Re-engineered method to correctly find join keys in complex expressions.
+        private (BoundExpression ProbeKey, BoundExpression BuildKey) FindPrimaryJoinKeys(BoundExpression? expression, string buildAlias)
+        {
+            if (expression is BoundBinaryExpression binaryExpr)
+            {
+                // Check for a simple equality condition.
+                if (binaryExpr.Operator == TokenType.Equals)
+                {
+                    var leftDataSource = GetDataSource(binaryExpr.Left);
+                    var rightDataSource = GetDataSource(binaryExpr.Right);
+
+                    if (leftDataSource != null && rightDataSource != null)
+                    {
+                        if (leftDataSource.Alias.Equals(buildAlias, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return (binaryExpr.Right, binaryExpr.Left); // Left is build side, Right is probe side
+                        }
+                        if (rightDataSource.Alias.Equals(buildAlias, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return (binaryExpr.Left, binaryExpr.Right); // Right is build side, Left is probe side
+                        }
+                    }
+                }
+
+                // If the ON clause has ANDs, recurse to find the first usable equality.
+                if (binaryExpr.Operator == TokenType.KeywordAnd)
+                {
+                    try { return FindPrimaryJoinKeys(binaryExpr.Left, buildAlias); }
+                    catch (QueryEngineException) { return FindPrimaryJoinKeys(binaryExpr.Right, buildAlias); }
+                }
+            }
+
+            throw new QueryEngineException("The JOIN ON clause must contain at least one simple equality comparison (e.g., tableA.id = tableB.id) that can be used for a hash join.");
+        }
     }
 }

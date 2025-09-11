@@ -1,43 +1,55 @@
 ﻿using CosmosDb.Query.Engine.Binder;
 using Newtonsoft.Json.Linq;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 
-namespace CosmosDb.Query.Engine.Executor.Operators;
-
-public sealed class ArrayFlattenOperator : IPhysicalOperator
+namespace CosmosDb.Query.Engine.Executor.Operators
 {
-    private readonly IPhysicalOperator _input;
-    private readonly BoundArrayJoin _join;
-
-    public ArrayFlattenOperator(IPhysicalOperator input, BoundArrayJoin join)
+    public sealed class ArrayFlattenOperator : IPhysicalOperator
     {
-        _input = input;
-        _join = join;
-    }
+        private readonly IPhysicalOperator _input;
+        private readonly BoundArrayJoin _join;
 
-    public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
-    {
-        await foreach (var parentRow in _input.ExecuteAsync(context))
+        public ArrayFlattenOperator(IPhysicalOperator input, BoundArrayJoin join)
         {
-            var evaluator = new ExpressionEvaluator(parentRow, context);
-            var arrayValue = await evaluator.EvaluateAsync(_join.ArraySource);
+            _input = input;
+            _join = join;
+        }
 
-            if (arrayValue is JArray array)
+        public async IAsyncEnumerable<Row> ExecuteAsync(ExecutionContext context)
+        {
+            await foreach (var parentRow in _input.ExecuteAsync(context))
             {
-                foreach (var item in array)
+                var evaluator = new ExpressionEvaluator(parentRow, context);
+                var arrayValue = await evaluator.EvaluateAsync(_join.ArraySource);
+
+                if (arrayValue is JArray array)
                 {
-                    var childValues = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-
-                    if (item is JObject itemObj)
+                    foreach (var item in array)
                     {
-                        childValues[$"{_join.IteratorAlias}.Document"] = itemObj;
-                    }
-                    else if (item is JValue itemVal)
-                    {
-                        childValues[$"{_join.IteratorAlias}.{_join.IteratorAlias}"] = itemVal.Value;
-                    }
+                        var childValues = new Dictionary<string, object>(System.StringComparer.OrdinalIgnoreCase);
 
-                    var childRow = new Row(childValues);
-                    yield return parentRow.MergeWith(childRow);
+                        // If the item from the array is an object, we treat it as a "Document"
+                        // for the new alias 'e'. This allows downstream access like 'e.message'.
+                        if (item is JObject itemObj)
+                        {
+                            childValues[$"{_join.IteratorAlias}.Document"] = itemObj;
+                        }
+                        // If the item is a primitive value (string, number, bool), we store
+                        // it directly, keyed by the alias itself (e.g., 'e.e').
+                        else if (item is JValue itemVal)
+                        {
+                            childValues[$"{_join.IteratorAlias}.{_join.IteratorAlias}"] = itemVal.Value;
+                        }
+                        else
+                        {
+                            // Handle other JToken types if necessary, or just store the token itself.
+                            childValues[$"{_join.IteratorAlias}.Document"] = item;
+                        }
+
+                        var childRow = new Row(childValues);
+                        yield return parentRow.MergeWith(childRow);
+                    }
                 }
             }
         }

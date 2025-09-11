@@ -1,72 +1,65 @@
-﻿using CosmosDb.Query.Engine.Binder;
+﻿// 4_Executor/LinqQueryExecutor.cs
+using CosmosDb.Query.Engine.Binder;
 using CosmosDb.Query.Engine.Common;
 using System.Linq.Dynamic.Core;
-using Newtonsoft.Json.Linq;
-using System.Text;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using System;
 
-namespace CosmosDb.Query.Engine.Executor;
-
-public sealed class LinqQueryExecutor
+namespace CosmosDb.Query.Engine.Executor
 {
-    private readonly ExecutionContext _context;
-    public LinqQueryExecutor(ExecutionContext context) => _context = context;
-
-    public async Task<List<Row>> ExecuteAsync(BoundQuery plan)
+    public sealed class LinqQueryExecutor
     {
-        var dataSourceProvider = new DataSourceProvider(_context);
+        private readonly ExecutionContext _context;
+        public LinqQueryExecutor(ExecutionContext context) => _context = context;
 
-        var fromData = await dataSourceProvider.GetDocumentsAsync((BoundTableSource)plan.From, plan.Where);
-        var queryableData = fromData.Select(d => new Row(new Dictionary<string, object> { { $"{plan.From.Alias}.Document", d } })).AsQueryable();
-
-        foreach (var join in plan.Joins.OfType<BoundStandardJoin>())
+        public async Task<List<Row>> ExecuteAsync(BoundQuery plan)
         {
-            var rightData = await dataSourceProvider.GetDocumentsAsync((BoundTableSource)join.DataSource, null);
-            var rightQueryable = rightData.Select(d => new Row(new Dictionary<string, object> { { $"{join.DataSource.Alias}.Document", d } })).AsQueryable();
-            var onClause = (BoundBinaryExpression)join.OnExpression;
-            var leftKey = new ExpressionToDynamicLinqVisitor().Visit(onClause.Left);
-            var rightKey = new ExpressionToDynamicLinqVisitor().Visit(onClause.Right);
-            queryableData = queryableData.Join(rightQueryable, leftKey, rightKey, "it.left.MergeWith(it.right)");
-        }
+            var dataSourceProvider = new DataSourceProvider(_context);
 
-        IQueryable dynamicQuery = queryableData.Select(r => r.ToExpandoObject());
+            var fromData = await dataSourceProvider.GetDocumentsAsync((BoundTableSource)plan.From, plan.Where);
+            var queryableData = fromData.Select(d => new Row(new Dictionary<string, object> { { $"{plan.From.Alias}.Document", d } })).AsQueryable();
 
-        var whereTranslator = new ExpressionToDynamicLinqVisitor();
-        if (plan.Where != null) { dynamicQuery = dynamicQuery.Where(whereTranslator.Visit(plan.Where)); }
-        if (plan.GroupBy != null)
-        {
-            var keySelector = string.Join(", ", plan.GroupBy.Columns.Select(c => $"{whereTranslator.Visit(c)} as {((BoundColumnExpression)c).Path.Replace('.', '_')}"));
-            dynamicQuery = dynamicQuery.GroupBy($"new({keySelector})", "it");
-            if (plan.Having != null) { var havingTranslator = new ExpressionToDynamicLinqVisitor(inGroupingContext: true); dynamicQuery = dynamicQuery.Where(havingTranslator.Visit(plan.Having)); }
-        }
-        if (plan.OrderBy != null)
-        {
-            var orderTranslator = new ExpressionToDynamicLinqVisitor(inGroupingContext: plan.GroupBy != null);
-            var ordering = string.Join(", ", plan.OrderBy.Columns.Select(c => $"{orderTranslator.Visit(c.Expression)} {(c.IsDescending ? "desc" : "asc")}"));
-            dynamicQuery = dynamicQuery.OrderBy(ordering);
-        }
+            IQueryable dynamicQuery = queryableData.Select(r => r.ToExpandoObject());
 
-        var selectTranslator = new ExpressionToDynamicLinqVisitor(inGroupingContext: plan.GroupBy != null);
-        var selects = string.Join(", ", plan.SelectList.Select(s => {
-            if (s.Expression is BoundSubqueryExpression or BoundFunctionCallExpression { FunctionName: "JSON_QUERY" }) { return $"null as {s.Alias.Replace('.', '_')}"; }
-            return $"{selectTranslator.Visit(s.Expression)} as {s.Alias.Replace('.', '_')}";
-        }));
+            var translator = new ExpressionToDynamicLinqVisitor();
 
-        var finalResult = dynamicQuery.Select($"new({selects})").ToDynamicList();
-
-        var outputRows = new List<Row>();
-        foreach (var item in finalResult)
-        {
-            var row = new Row(item);
-            var newValues = new Dictionary<string, object>(row.Values, StringComparer.OrdinalIgnoreCase);
-            var evaluator = new ExpressionEvaluator(row, _context);
-            foreach (var selectItem in plan.SelectList)
+            if (plan.GroupBy != null)
             {
-                if (selectItem.Expression is BoundSubqueryExpression or BoundFunctionCallExpression { FunctionName: "JSON_QUERY" })
-                { newValues[selectItem.Alias.Replace('.', '_')] = await evaluator.EvaluateAsync(selectItem.Expression); }
+                var keySelector = string.Join(", ", plan.GroupBy.Columns.Select(c =>
+                {
+                    var keyExpr = translator.Visit(c);
+                    var keyAlias = (c is BoundColumnExpression bc) ? $"{bc.DataSource.Alias}_{bc.Path.Replace('.', '_')}" : $"key_{Guid.NewGuid():N}";
+                    return $"{keyExpr} as {keyAlias}";
+                }));
+
+                dynamicQuery = dynamicQuery.GroupBy($"new({keySelector})", "it");
+
+                if (plan.Having != null)
+                {
+                    var havingTranslator = new ExpressionToDynamicLinqVisitor(inGroupingContext: true);
+                    dynamicQuery = dynamicQuery.Where(havingTranslator.Visit(plan.Having));
+                }
             }
-            var finalValues = newValues.ToDictionary(kvp => kvp.Key.Replace('_', '.'), kvp => kvp.Value);
-            outputRows.Add(new Row(finalValues));
+
+            var selectTranslator = new ExpressionToDynamicLinqVisitor(inGroupingContext: plan.GroupBy != null);
+            var selects = string.Join(", ", plan.SelectList.Select(s =>
+            {
+                var alias = s.Alias.Replace('.', '_');
+                return $"{selectTranslator.Visit(s.Expression)} as {alias}";
+            }));
+
+            var finalResult = dynamicQuery.Select($"new({selects})").ToDynamicList();
+
+            var outputRows = new List<Row>();
+            foreach (var item in finalResult)
+            {
+                var row = new Row(item);
+                var finalValues = row.Values.ToDictionary(kvp => kvp.Key.Replace('_', '.'), kvp => kvp.Value);
+                outputRows.Add(new Row(finalValues));
+            }
+            return outputRows;
         }
-        return outputRows;
     }
 }

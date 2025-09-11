@@ -1,0 +1,19 @@
+# Visual Studio user-specific files
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Build results
+bin/
+obj/
+Debug/
+Release/
+
+# VS cache
+.vs/
+
+# Others
+*.log
+*.vsidx
+*.db

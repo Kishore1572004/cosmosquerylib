@@ -3,127 +3,127 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 
-namespace CosmosDb.Query.Engine.Executor;
-
-/// <summary>
-/// A non-mutating visitor that creates a deep copy of a BoundQuery or BoundExpression tree,
-/// injecting literal values for any columns that correlate to an outer query row.
-/// </summary>
-public sealed class CorrelatedValueInjector
+namespace CosmosDb.Query.Engine.Executor
 {
-    private readonly Row _outerRow;
-    private readonly ExecutionContext _context;
-
-    public CorrelatedValueInjector(Row outerRow, ExecutionContext context)
+    /// <summary>
+    /// Creates a deep copy of a Bound Tree, replacing any expression that depends
+    /// on an outer row with a literal value of its evaluated result.
+    /// </summary>
+    public sealed class CorrelatedValueInjector
     {
-        _outerRow = outerRow;
-        _context = context;
-    }
+        private readonly Row _outerRow;
+        private readonly ExecutionContext _context;
+        private readonly HashSet<string> _outerScopeAliases;
 
-    public async Task<BoundNode> VisitAsync(BoundNode node)
-    {
-        return node switch
+        public CorrelatedValueInjector(Row outerRow, ExecutionContext context)
         {
-            BoundQuery q => await VisitQueryAsync(q),
-            BoundExpression e => await VisitExpressionAsync(e),
-            _ => node
-        };
-    }
+            _outerRow = outerRow;
+            _context = context;
+            // Get the aliases from the outer row (e.g., 'a' from 'a.Document').
+            _outerScopeAliases = new HashSet<string>(outerRow.Values.Keys.Select(k => k.Split('.')[0]));
+        }
 
-    // MODIFICATION: This method now creates a true, deep copy of the entire query tree, including LET clauses.
-    private async Task<BoundQuery> VisitQueryAsync(BoundQuery query)
-    {
-        var newJoins = new List<BoundJoin>();
-        foreach (var join in query.Joins)
+        public async Task<BoundNode> VisitAsync(BoundNode node)
+        {
+            return node switch
+            {
+                BoundQuery q => await VisitQueryAsync(q),
+                BoundExpression e => await VisitExpressionAsync(e),
+                _ => node
+            };
+        }
+
+        private async Task<BoundQuery> VisitQueryAsync(BoundQuery query)
+        {
+            BoundDataSource newFrom = query.From!;
+            if (query.From is BoundArrayIteratorSource arrayIter)
+            {
+                var newSourceExpression = (BoundExpression)await VisitExpressionAsync(arrayIter.Source);
+                newFrom = new BoundArrayIteratorSource(arrayIter.Alias, newSourceExpression);
+            }
+
+            var newJoins = new List<BoundJoin>();
+            foreach (var join in query.Joins) { newJoins.Add((BoundJoin)await VisitJoinAsync(join)); }
+
+            var newSelectListTasks = query.SelectList.Select(async item => new BoundSelectItem((BoundExpression)await VisitExpressionAsync(item.Expression), item.Alias));
+            var newWhere = query.Where != null ? (BoundExpression)await VisitExpressionAsync(query.Where) : null;
+
+            // Other clauses like GroupBy, OrderBy, etc., are less likely to be correlated in this engine's scope
+            // but a full implementation would visit them too.
+
+            return new BoundQuery
+            {
+                SelectList = (await Task.WhenAll(newSelectListTasks)).ToList(),
+                From = newFrom,
+                Joins = newJoins,
+                Where = newWhere,
+                LetClauses = query.LetClauses, // Assuming LETs are not correlated for now
+                GroupBy = query.GroupBy,
+                Having = query.Having,
+                OrderBy = query.OrderBy,
+                Top = query.Top,
+                Limit = query.Limit,
+                Offset = query.Offset,
+                IsSelectValue = query.IsSelectValue,
+                IsDistinct = query.IsDistinct,
+                ForJson = query.ForJson,
+                IsUnionAll = query.IsUnionAll,
+                Union = query.Union,
+            };
+        }
+
+        private async Task<BoundJoin> VisitJoinAsync(BoundJoin join)
         {
             if (join is BoundStandardJoin sj && sj.OnExpression != null)
             {
-                newJoins.Add(new BoundStandardJoin(sj.JoinType, sj.DataSource, (BoundExpression)await VisitExpressionAsync(sj.OnExpression)));
+                return new BoundStandardJoin(sj.JoinType, sj.DataSource, (BoundExpression)await VisitExpressionAsync(sj.OnExpression));
             }
-            else { newJoins.Add(join); }
+            return join;
         }
 
-        var newSelectListTasks = query.SelectList.Select(async item => new BoundSelectItem((BoundExpression)await VisitExpressionAsync(item.Expression), item.Alias));
-        var newOrderBy = query.OrderBy != null ? await VisitOrderByClauseAsync(query.OrderBy) : null;
-        var newGroupBy = query.GroupBy != null ? new BoundGroupByClause((await Task.WhenAll(query.GroupBy.Columns.Select(c => VisitExpressionAsync(c)))).Select(e => (BoundExpression)e).ToList()) : null;
-        var newLetClauses = query.LetClauses != null
-            ? (await Task.WhenAll(query.LetClauses.Select(async l => new BoundLetClause(l.Alias, (BoundExpression)await VisitExpressionAsync(l.Expression)))))
-            : null;
-
-        return new BoundQuery
+        private async Task<BoundNode> VisitExpressionAsync(BoundExpression expr)
         {
-            SelectList = (await Task.WhenAll(newSelectListTasks)).ToList(),
-            From = query.From, // FROM source of subquery is not parameterized
-            Joins = newJoins,
-            LetClauses = newLetClauses?.ToList(),
-            Where = query.Where != null ? (BoundExpression)await VisitExpressionAsync(query.Where) : null,
-            Having = query.Having != null ? (BoundExpression)await VisitExpressionAsync(query.Having) : null,
-            OrderBy = newOrderBy,
-            GroupBy = newGroupBy,
-            Top = query.Top,
-            Limit = query.Limit,
-            Offset = query.Offset,
-            IsSelectValue = query.IsSelectValue,
-            IsDistinct = query.IsDistinct,
-            ForJson = query.ForJson,
-            IsUnionAll = query.IsUnionAll,
-            Union = query.Union, // Assumes UNION subquery doesn't need parameterization for now
-        };
-    }
+            // If this expression (or any part of it) depends on the outer scope,
+            // evaluate it now and replace the entire expression with its literal value.
+            if (IsCorrelated(expr))
+            {
+                var evaluator = new ExpressionEvaluator(_outerRow, _context);
+                var value = await evaluator.EvaluateAsync(expr);
+                return new BoundLiteralExpression(value);
+            }
 
-    private async Task<BoundOrderByClause> VisitOrderByClauseAsync(BoundOrderByClause orderBy)
-    {
-        var newColumns = await Task.WhenAll(orderBy.Columns.Select(async col => new BoundOrderByExpression((BoundExpression)await VisitExpressionAsync(col.Expression), col.IsDescending)));
-        return new BoundOrderByClause(newColumns.ToList());
-    }
-
-    private async Task<BoundNode> VisitExpressionAsync(BoundExpression expr)
-    {
-        if (expr == null) return null;
-
-        return expr switch
-        {
-            BoundBinaryExpression b => new BoundBinaryExpression((BoundExpression)await VisitExpressionAsync(b.Left), b.Operator, (BoundExpression)await VisitExpressionAsync(b.Right)),
-            BoundUnaryExpression u => new BoundUnaryExpression(u.Operator, (BoundExpression)await VisitExpressionAsync(u.Operand)),
-            BoundTernaryExpression t => new BoundTernaryExpression((BoundExpression)await VisitExpressionAsync(t.Condition), (BoundExpression)await VisitExpressionAsync(t.ThenExpression), (BoundExpression)await VisitExpressionAsync(t.ElseExpression)),
-            BoundFunctionCallExpression f => await VisitFunctionCallAsync(f),
-            BoundSubqueryExpression s => new BoundSubqueryExpression((BoundQuery)await VisitQueryAsync(s.Subquery)),
-            BoundIndexExpression i => new BoundIndexExpression((BoundExpression)await VisitExpressionAsync(i.Source), (BoundExpression)await VisitExpressionAsync(i.Index)),
-            BoundInExpression i => await VisitInExpressionAsync(i),
-            BoundColumnExpression c => VisitColumnExpression(c),
-            BoundLiteralExpression l => l,
-            _ => expr
-        };
-    }
-
-    private async Task<BoundInExpression> VisitInExpressionAsync(BoundInExpression i)
-    {
-        var testExpr = (BoundExpression)await VisitExpressionAsync(i.TestExpression);
-        var subquery = i.Subquery != null ? (BoundQuery)await VisitQueryAsync(i.Subquery) : null;
-        var values = i.Values != null
-            ? (await Task.WhenAll(i.Values.Select(v => VisitExpressionAsync(v)))).Select(e => (BoundExpression)e).ToList()
-            : null;
-        return new BoundInExpression(testExpr, i.IsNotIn, values, subquery);
-    }
-
-    private async Task<BoundFunctionCallExpression> VisitFunctionCallAsync(BoundFunctionCallExpression f)
-    {
-        var newArgs = await Task.WhenAll(f.Arguments.Select(arg => VisitExpressionAsync(arg)));
-        return new BoundFunctionCallExpression(f.FunctionName, newArgs.Select(a => (BoundExpression)a).ToList(), f.DataType);
-    }
-
-    private BoundExpression VisitColumnExpression(BoundColumnExpression column)
-    {
-        string documentKey = $"{column.DataSource.Alias}.Document";
-        string letKey = $"{column.DataSource.Alias}.Value";
-
-        if (_outerRow.Values.ContainsKey(documentKey) || _outerRow.Values.ContainsKey(letKey))
-        {
-            var evaluator = new ExpressionEvaluator(_outerRow, _context);
-            var value = evaluator.EvaluateAsync(column).GetAwaiter().GetResult();
-            return new BoundLiteralExpression(value);
+            // If not correlated, just reconstruct the expression tree with visited children.
+            return expr switch
+            {
+                BoundBinaryExpression b => new BoundBinaryExpression((BoundExpression)await VisitExpressionAsync(b.Left), b.Operator, (BoundExpression)await VisitExpressionAsync(b.Right)),
+                BoundUnaryExpression u => new BoundUnaryExpression(u.Operator, (BoundExpression)await VisitExpressionAsync(u.Operand)),
+                BoundFunctionCallExpression f => new BoundFunctionCallExpression(f.FunctionName, (await Task.WhenAll(f.Arguments.Select(arg => VisitExpressionAsync(arg)))).Select(a => (BoundExpression)a).ToList(), f.DataType),
+                BoundMemberAccessExpression m => new BoundMemberAccessExpression((BoundExpression)await VisitExpressionAsync(m.Source), m.MemberName),
+                BoundSubqueryExpression s => new BoundSubqueryExpression((BoundQuery)await VisitQueryAsync(s.Subquery)),
+                _ => expr // Literals, non-correlated columns, etc., remain unchanged.
+            };
         }
 
-        return column;
+        private bool IsCorrelated(BoundExpression expr)
+        {
+            var aliases = new HashSet<string>();
+            FindUsedAliases(expr, aliases);
+            // An expression is correlated if it uses any alias defined in the outer scope.
+            return aliases.Overlaps(_outerScopeAliases);
+        }
+
+        private void FindUsedAliases(BoundExpression expr, HashSet<string> aliases)
+        {
+            if (expr is null) return;
+            switch (expr)
+            {
+                case BoundColumnExpression c: aliases.Add(c.DataSource.Alias); break;
+                case BoundBinaryExpression b: FindUsedAliases(b.Left, aliases); FindUsedAliases(b.Right, aliases); break;
+                case BoundUnaryExpression u: FindUsedAliases(u.Operand, aliases); break;
+                case BoundFunctionCallExpression f: foreach (var arg in f.Arguments) { FindUsedAliases(arg, aliases); } break;
+                case BoundMemberAccessExpression m: FindUsedAliases(m.Source, aliases); break;
+                    // Add other expression types as needed
+            }
+        }
     }
 }

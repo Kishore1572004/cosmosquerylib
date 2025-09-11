@@ -1,27 +1,14 @@
 [
   {
-    "eventName": "Future of Work Forum",
-    "targetAttendance": 150,
-    "eventStatus": "Active"
+    "EventStatus": "Success",
+    "TotalEvents": 136
   },
   {
-    "eventName": "Developer Day: Cloud Native",
-    "targetAttendance": 280,
-    "eventStatus": "Active"
+    "EventStatus": null,
+    "TotalEvents": 7
   },
   {
-    "eventName": "Cloud AI Summit",
-    "targetAttendance": 550,
-    "eventStatus": "Active"
-  },
-  {
-    "eventName": "Cybersecurity Briefing",
-    "targetAttendance": 170,
-    "eventStatus": "Active"
-  },
-  {
-    "eventName": "Public Codefest",
-    "targetAttendance": 200,
-    "eventStatus": "Active"
+    "EventStatus": "Failure",
+    "TotalEvents": 1
   }
 ]

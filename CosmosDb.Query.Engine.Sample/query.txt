@@ -1,10 +1,10 @@
-SELECT
-    c.eventName,
-    c.targetAttendance,
-    c.eventStatus
-FROM c IN emc.global
-WHERE
-    c.eventStatus = "Active"
-    AND c.targetAttendance >= 150
-ORDER BY
-    c.targetAttendance DESC
+SELECT a.response.status AS EventStatus, 
+       COUNT(1) AS TotalEvents 
+FROM Activity a 
+GROUP BY a.response.status 
+
+SELECT a.data.eventManagement.generalEventDetails.eventInstance.eventName AS EventName, 
+       a.data.eventManagement.generalEventDetails.eventInstance.eventStartDatetime AS StartDateTime 
+FROM Activity a 
+WHERE CONTAINS(a.data.eventManagement.generalEventDetails.eventInstance.eventName, "Fundamentals") 
+ORDER BY a.data.eventManagement.generalEventDetails.eventInstance.eventStartDatetime 

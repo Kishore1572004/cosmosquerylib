@@ -1,34 +1,45 @@
-﻿using CosmosDb.Query.Engine.Binder;
+﻿// 4_Executor/ExecutionContext.cs
+using CosmosDb.Query.Engine.Binder;
 using CosmosDb.Query.Engine.Common;
 using Microsoft.Azure.Cosmos;
+using System;
+using System.Collections.Generic;
 using System.Net;
+using System.Threading.Tasks;
 
-namespace CosmosDb.Query.Engine.Executor;
-
-public sealed class ExecutionContext
+namespace CosmosDb.Query.Engine.Executor
 {
-    public CosmosClient Client { get; }
-    public string DatabaseId { get; }
-    public Func<BoundQuery, Task<List<Row>>> SubqueryExecutor { get; }
-    private readonly Dictionary<string, Container> _containerCache = new(StringComparer.OrdinalIgnoreCase);
-
-    public ExecutionContext(CosmosClient client, string dbId, Func<BoundQuery, Task<List<Row>>> subqueryExecutor)
+    public sealed class ExecutionContext
     {
-        Client = client; DatabaseId = dbId; SubqueryExecutor = subqueryExecutor;
-    }
+        public CosmosClient Client { get; }
+        public string DatabaseId { get; }
 
-    public async Task<Container> GetContainerAsync(string name)
-    {
-        if (!_containerCache.TryGetValue(name, out var container))
+        // THE FIX: This property now holds the Caching Executor.
+        public CachingSubqueryExecutor CachingSubqueryExecutor { get; }
+
+        private readonly Dictionary<string, Container> _containerCache = new(StringComparer.OrdinalIgnoreCase);
+
+        // The constructor now creates the CachingSubqueryExecutor wrapper.
+        public ExecutionContext(CosmosClient client, string dbId, Func<BoundQuery, Task<List<Row>>> subqueryExecutor)
         {
-            container = Client.GetDatabase(DatabaseId).GetContainer(name);
-            try { await container.ReadContainerAsync(); }
-            catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-            {
-                throw new QueryEngineException($"The table '{name}' referenced in the query does not exist in the database '{DatabaseId}'. Please check for typos and case-sensitivity.");
-            }
-            _containerCache[name] = container;
+            Client = client;
+            DatabaseId = dbId;
+            CachingSubqueryExecutor = new CachingSubqueryExecutor(subqueryExecutor);
         }
-        return container;
+
+        public async Task<Container> GetContainerAsync(string name)
+        {
+            if (!_containerCache.TryGetValue(name, out var container))
+            {
+                container = Client.GetDatabase(DatabaseId).GetContainer(name);
+                try { await container.ReadContainerAsync(); }
+                catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+                {
+                    throw new QueryEngineException($"The table '{name}' referenced in the query does not exist in the database '{DatabaseId}'.");
+                }
+                _containerCache[name] = container;
+            }
+            return container;
+        }
     }
 }
