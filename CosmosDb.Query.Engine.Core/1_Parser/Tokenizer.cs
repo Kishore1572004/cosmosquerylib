@@ -16,7 +16,11 @@ namespace CosmosDb.Query.Engine.Parser
             { "AND", TokenType.KeywordAnd }, { "OR", TokenType.KeywordOr }, { "NOT", TokenType.KeywordNot },
             { "LIKE", TokenType.KeywordLike }, { "IN", TokenType.KeywordIn }, { "BETWEEN", TokenType.KeywordBetween },
             { "EXISTS", TokenType.KeywordExists }, { "UNION", TokenType.KeywordUnion }, { "ALL", TokenType.KeywordAll },
-            { "GROUP", TokenType.KeywordGroupBy }, { "BY", TokenType.KeywordGroupBy }, { "HAVING", TokenType.KeywordHaving },
+            
+            // THE FIX: Add "BY" to the keyword dictionary.
+            { "BY", TokenType.KeywordBy },
+
+            { "GROUP", TokenType.KeywordGroupBy }, { "HAVING", TokenType.KeywordHaving },
             { "ORDER", TokenType.KeywordOrderBy }, { "ASC", TokenType.KeywordAsc }, { "DESC", TokenType.KeywordDesc },
             { "CASE", TokenType.KeywordCase }, { "WHEN", TokenType.KeywordWhen }, { "THEN", TokenType.KeywordThen },
             { "ELSE", TokenType.KeywordElse }, { "END", TokenType.KeywordEnd }, { "LEFT", TokenType.KeywordLeft },

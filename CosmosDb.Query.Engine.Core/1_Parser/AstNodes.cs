@@ -1,7 +1,14 @@
 ﻿using CosmosDb.Query.Engine.Parser;
 using System.Collections.Generic;
+using CosmosDb.Query.Engine.Common;
+using System;
+using System.Linq;
 
+// =================================================================================================
+// AST (Abstract Syntax Tree) NODE DEFINITIONS
+// =================================================================================================
 public abstract record AstNode;
+public record QueryBatchNode(IReadOnlyList<SelectStatementNode> Statements) : AstNode;
 public record LetClauseNode(string Alias, ExpressionNode Expression) : AstNode;
 public record SelectStatementNode(bool IsSelectValue, bool IsDistinct, int? Top, List<SelectItemNode> SelectList, AstNode? FromSource, List<JoinNode> Joins, IReadOnlyList<LetClauseNode> LetClauses, ExpressionNode? Where, GroupByClauseNode? GroupBy, ExpressionNode? Having, OrderByClauseNode? OrderBy, OffsetLimitClauseNode? OffsetLimit, SelectStatementNode? Union = null, bool IsUnionAll = false, bool ForJson = false) : AstNode;
 public record SelectItemNode(ExpressionNode Expression, string? Alias = null) : AstNode;

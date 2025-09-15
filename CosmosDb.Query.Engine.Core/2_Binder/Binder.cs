@@ -1,15 +1,12 @@
-﻿// 2_Binder/Binder.cs
+﻿// 2_Binder.cs
 using CosmosDb.Query.Engine.Common;
-using CosmosDb.Query.Engine.Parser; // <-- IMPORTANT: Using the parser's namespace to see the AST nodes
+using CosmosDb.Query.Engine.Parser;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 
 namespace CosmosDb.Query.Engine.Binder
 {
-    // NOTE: All AST Node definitions (AstNode, SelectStatementNode, etc.) have been moved back to the 1_Praser.cs file,
-    // where they correctly belong. This file now only contains Bound Tree definitions.
-
     #region --- Bound Node Definitions & Function Registries ---
     public record FunctionSignature(Type ReturnType, params Type[] ArgumentTypes);
     public static class BoundScalarFunctions
@@ -26,8 +23,9 @@ namespace CosmosDb.Query.Engine.Binder
             { "ARRAY_CONTAINS", new(typeof(bool), typeof(object), typeof(object)) }, { "ARRAY_LENGTH", new(typeof(int), typeof(object)) }, { "ARRAY_TO_STRING", new(typeof(string), typeof(object), typeof(string)) },
             { "ST_DISTANCE", new(typeof(double), typeof(object), typeof(object)) }, { "GETCURRENTDATETIME", new(typeof(string)) },
             { "ISNULL", new(typeof(object), typeof(object), typeof(object)) }, { "JSON_QUERY", new(typeof(object), typeof(object)) },
-            { "DateTimeDiff", new(typeof(long), typeof(string), typeof(string), typeof(string)) }
+            { "DateTimeDiff", new(typeof(long), typeof(string), typeof(string), typeof(string)) },  { "DateTimeAdd", new(typeof(string), typeof(string), typeof(int), typeof(string)) }
         };
+    
         public static bool TryGet(string name, out FunctionSignature sig) => Functions.TryGetValue(name, out sig);
     }
     public static class BoundAggregateFunctions
@@ -40,6 +38,11 @@ namespace CosmosDb.Query.Engine.Binder
         public static bool TryGet(string name, out FunctionSignature sig) => Aggs.TryGetValue(name, out sig);
     }
     public abstract class BoundNode { }
+    public sealed class BoundQueryBatch : BoundNode
+    {
+        public IReadOnlyList<BoundQuery> Queries { get; }
+        public BoundQueryBatch(IReadOnlyList<BoundQuery> queries) => Queries = queries;
+    }
     public sealed class BoundQuery : BoundNode { public bool IsSelectValue { get; set; } public bool IsDistinct { get; set; } public int? Top { get; set; } public List<BoundSelectItem> SelectList { get; set; } = new(); public BoundDataSource? From { get; set; } public List<BoundJoin> Joins { get; set; } = new(); public List<BoundLetClause> LetClauses { get; set; } = new(); public BoundExpression? Where { get; set; } public BoundGroupByClause? GroupBy { get; set; } public BoundExpression? Having { get; set; } public BoundOrderByClause? OrderBy { get; set; } public int? Offset { get; set; } public int? Limit { get; set; } public BoundQuery? Union { get; set; } public bool IsUnionAll { get; set; } public bool ForJson { get; set; } }
     public sealed class BoundSelectItem : BoundNode { public BoundExpression Expression { get; } public string? Alias { get; } public BoundSelectItem(BoundExpression expression, string? alias) { Expression = expression; Alias = alias; } }
     public abstract class BoundExpression : BoundNode { public Type? DataType { get; set; } }
@@ -102,50 +105,41 @@ namespace CosmosDb.Query.Engine.Binder
     #region --- Binder Class ---
     public sealed class Binder
     {
-        public BoundQuery Bind(AstNode node)
+        public BoundQueryBatch Bind(QueryBatchNode batchNode)
         {
-            if (node is SelectStatementNode s) { return BindSelectStatement(s); }
-            throw new QueryEngineException("Only SELECT statements are supported at the top level.");
+            var boundQueries = new List<BoundQuery>();
+            foreach (var statement in batchNode.Statements)
+            {
+                var statementBinder = new Binder();
+                boundQueries.Add(statementBinder.BindSelectStatement(statement));
+            }
+            return new BoundQueryBatch(boundQueries);
         }
 
-        private BoundQuery BindSelectStatement(SelectStatementNode ast, Scope? parentScope = null)
+        internal BoundQuery BindSelectStatement(SelectStatementNode ast, Scope? parentScope = null)
         {
             var query = new BoundQuery();
             var scope = new Scope(parentScope);
 
             if (ast.FromSource != null) { query.From = BindFromSource(ast.FromSource, scope); }
-
             foreach (var joinNode in ast.Joins) { query.Joins.Add(BindJoin(joinNode, scope)); }
-
             query.LetClauses = ast.LetClauses.Select(let => BindLetClause(let, scope)).ToList();
             foreach (var letClause in query.LetClauses) { scope.AddDataSource(new BoundLetDataSource(letClause.Alias, letClause.Expression)); }
-
             bool isGroupingQuery = ast.GroupBy != null || ast.SelectList.Any(s => s.Expression is FunctionCallExpressionNode f && BoundAggregateFunctions.TryGet(f.FunctionName, out _));
-
             query.Where = ast.Where != null ? BindExpression(ast.Where, scope, isWhereClause: true) : null;
-
             query.SelectList = ast.SelectList.Select(s => BindSelectItem(s, scope, isGroupingQuery, ast.IsSelectValue)).ToList();
             var selectListAliasMap = query.SelectList.Where(s => !string.IsNullOrEmpty(s.Alias)).ToDictionary(s => s.Alias!, s => s.Expression, StringComparer.OrdinalIgnoreCase);
-
             if (ast.GroupBy != null)
             {
                 var boundGroupByColumns = new List<BoundExpression>();
                 foreach (var groupByCol in ast.GroupBy.Columns)
                 {
-                    if (groupByCol is ColumnExpressionNode colNode && selectListAliasMap.TryGetValue(colNode.Name, out var selectExpr))
-                    {
-                        boundGroupByColumns.Add(selectExpr);
-                    }
-                    else
-                    {
-                        boundGroupByColumns.Add(BindExpression(groupByCol, scope, isAggregating: isGroupingQuery));
-                    }
+                    if (groupByCol is ColumnExpressionNode colNode && selectListAliasMap.TryGetValue(colNode.Name, out var selectExpr)) { boundGroupByColumns.Add(selectExpr); }
+                    else { boundGroupByColumns.Add(BindExpression(groupByCol, scope, isAggregating: isGroupingQuery)); }
                 }
                 query.GroupBy = new BoundGroupByClause(boundGroupByColumns);
             }
-
             query.Having = ast.Having != null ? BindExpression(ast.Having, scope, allowAggregates: true, isAggregating: true) : null;
-
             if (ast.OrderBy != null)
             {
                 var boundOrderByColumns = new List<BoundOrderByExpression>();
@@ -158,9 +152,7 @@ namespace CosmosDb.Query.Engine.Binder
                 }
                 query.OrderBy = new BoundOrderByClause(boundOrderByColumns);
             }
-
             if (ast.OffsetLimit != null) { if (ast.Top.HasValue) { throw new QueryEngineException("TOP cannot be used with OFFSET LIMIT."); } if (query.OrderBy == null) { throw new QueryEngineException("OFFSET LIMIT can only be used with an ORDER BY clause."); } var boundOffset = BindExpression(ast.OffsetLimit.Offset, scope); if (boundOffset is not BoundLiteralExpression { Value: int offsetVal } || offsetVal < 0) { throw new QueryEngineException("OFFSET value must be a non-negative integer literal."); } query.Offset = offsetVal; var boundLimit = BindExpression(ast.OffsetLimit.Limit, scope); if (boundLimit is not BoundLiteralExpression { Value: int limitVal } || limitVal < 0) { throw new QueryEngineException("LIMIT value must be a non-negative integer literal."); } query.Limit = limitVal; }
-
             query.IsDistinct = ast.IsDistinct; query.IsSelectValue = ast.IsSelectValue; query.Top = ast.Top; query.IsUnionAll = ast.IsUnionAll; query.ForJson = ast.ForJson;
             if (ast.Union != null) { query.Union = BindSelectStatement(ast.Union); }
             return query;
@@ -178,28 +170,16 @@ namespace CosmosDb.Query.Engine.Binder
             currentScope.AddDataSource(boundSource);
             return boundSource;
         }
-
         private BoundJoin BindJoin(JoinNode node, Scope currentScope)
         {
             switch (node)
             {
-                case StandardJoinNode sj:
-                    var dataSource = BindFromSource(sj.TableSource, currentScope);
-                    var onExpression = sj.OnExpression != null ? BindExpression(sj.OnExpression, currentScope) : null;
-                    return new BoundStandardJoin(sj.JoinType, dataSource, onExpression);
-                case ArrayJoinNode aj:
-                    var arraySource = BindExpression(aj.ArraySource, currentScope);
-                    currentScope.AddDataSource(new BoundTableSource(aj.IteratorAlias, aj.IteratorAlias));
-                    return new BoundArrayJoin(aj.IteratorAlias, arraySource);
-                case ApplyNode an:
-                    var boundSubquery = BindSelectStatement(an.Subquery.SelectStatement, currentScope);
-                    var subquerySource = new BoundSubquerySource(boundSubquery, an.Subquery.Alias);
-                    currentScope.AddDataSource(subquerySource);
-                    return new BoundApplyNode(an.JoinType, subquerySource);
+                case StandardJoinNode sj: var dataSource = BindFromSource(sj.TableSource, currentScope); var onExpression = sj.OnExpression != null ? BindExpression(sj.OnExpression, currentScope) : null; return new BoundStandardJoin(sj.JoinType, dataSource, onExpression);
+                case ArrayJoinNode aj: var arraySource = BindExpression(aj.ArraySource, currentScope); currentScope.AddDataSource(new BoundTableSource(aj.IteratorAlias, aj.IteratorAlias)); return new BoundArrayJoin(aj.IteratorAlias, arraySource);
+                case ApplyNode an: var boundSubquery = BindSelectStatement(an.Subquery.SelectStatement, currentScope); var subquerySource = new BoundSubquerySource(boundSubquery, an.Subquery.Alias); currentScope.AddDataSource(subquerySource); return new BoundApplyNode(an.JoinType, subquerySource);
                 default: throw new QueryEngineException("Unsupported join type in binder.");
             }
         }
-
         private BoundLetClause BindLetClause(LetClauseNode node, Scope currentScope) => new(node.Alias, BindExpression(node.Expression, currentScope));
         private BoundSelectItem BindSelectItem(SelectItemNode node, Scope currentScope, bool isAggregatingContext, bool isSelectValue) { var expr = BindExpression(node.Expression, currentScope, allowAggregates: true, isAggregating: isAggregatingContext); var alias = node.Alias; if (isSelectValue) { alias = "VALUE"; } else if (string.IsNullOrEmpty(alias)) { alias = expr switch { BoundColumnExpression col => col.Path.Split('.').Last(), BoundMemberAccessExpression memberAccess => memberAccess.MemberName, _ => null }; if (alias == null && expr is not BoundSubqueryExpression && expr is not BoundLiteralExpression) { throw new QueryEngineException($"Expressions in SELECT list must have an alias (e.g., 'COUNT(p.id) AS Total')."); } } return new(expr, alias); }
 
@@ -232,17 +212,10 @@ namespace CosmosDb.Query.Engine.Binder
         private BoundExpression BindMemberAccess(MemberAccessExpressionNode m, Scope currentScope, bool allowAggregates, bool isAggregating, bool isWhereClause)
         {
             var source = BindExpression(m.Source, currentScope, allowAggregates, isAggregating, isWhereClause);
-            if (source is BoundColumnExpression col && col.Path == "$SELF")
-            {
-                return new BoundColumnExpression(m.MemberName, col.DataSource);
-            }
-            else if (source is BoundColumnExpression col2)
-            {
-                return new BoundColumnExpression($"{col2.Path}.{m.MemberName}", col2.DataSource);
-            }
+            if (source is BoundColumnExpression col && col.Path == "$SELF") { return new BoundColumnExpression(m.MemberName, col.DataSource); }
+            else if (source is BoundColumnExpression col2) { return new BoundColumnExpression($"{col2.Path}.{m.MemberName}", col2.DataSource); }
             return new BoundMemberAccessExpression(source, m.MemberName);
         }
-
         private BoundExpression BindFunction(FunctionCallExpressionNode f, Scope currentScope, bool allowAggregates, bool isWhereClause)
         {
             if (isWhereClause && BoundAggregateFunctions.TryGet(f.FunctionName, out _)) { throw new QueryEngineException($"Aggregate function '{f.FunctionName}' is not allowed in a WHERE clause."); }
@@ -251,17 +224,10 @@ namespace CosmosDb.Query.Engine.Binder
             if (allowAggregates && BoundAggregateFunctions.TryGet(f.FunctionName, out var agg)) { return new BoundFunctionCallExpression(f.FunctionName, boundArgs, agg.ReturnType); }
             throw new QueryEngineException($"Function '{f.FunctionName}' is not recognized.");
         }
-
         private BoundExpression BindColumn(string name, Scope currentScope)
         {
             if (name == "*") return new BoundColumnExpression("*", null!);
-
-            if (currentScope.ContainsAlias(name))
-            {
-                var aliasDataSource = currentScope.ResolveDataSource(name);
-                return new BoundColumnExpression("$SELF", aliasDataSource);
-            }
-
+            if (currentScope.ContainsAlias(name)) { var aliasDataSource = currentScope.ResolveDataSource(name); return new BoundColumnExpression("$SELF", aliasDataSource); }
             var allVisibleAliases = currentScope.GetAllAliases().ToList();
             if (allVisibleAliases.Count != 1)
             {
@@ -271,20 +237,12 @@ namespace CosmosDb.Query.Engine.Binder
                     var ds = currentScope.ResolveDataSource(alias);
                     if (ds is BoundTableSource || ds is BoundSubquerySource)
                     {
-                        if (targetSource != null)
-                        {
-                            throw new QueryEngineException($"Ambiguous column: '{name}'. Qualify with a table alias (e.g., 'p.Name'). Available aliases: {string.Join(", ", allVisibleAliases)}.");
-                        }
+                        if (targetSource != null) { throw new QueryEngineException($"Ambiguous column: '{name}'. Qualify with a table alias (e.g., 'p.Name'). Available aliases: {string.Join(", ", allVisibleAliases)}."); }
                         targetSource = ds;
                     }
                 }
-
-                if (targetSource != null)
-                {
-                    return new BoundColumnExpression(name, targetSource);
-                }
+                if (targetSource != null) { return new BoundColumnExpression(name, targetSource); }
             }
-
             var singleDataSource = currentScope.ResolveDataSource(null);
             return new BoundColumnExpression(name, singleDataSource);
         }

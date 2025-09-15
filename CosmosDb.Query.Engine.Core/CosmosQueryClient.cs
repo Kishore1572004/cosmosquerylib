@@ -2,25 +2,21 @@
 using Microsoft.Azure.Cosmos;
 using Newtonsoft.Json.Linq;
 using CosmosDb.Query.Engine.Parser;
+using CosmosDb.Query.Engine.Binder;
 using CosmosDb.Query.Engine.Optimizer;
 using CosmosDb.Query.Engine.Executor;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System;
+using Newtonsoft.Json;
 
-// =========================================================================================
-// THE DEFINITIVE FIX: Add the using directive for the Binder namespace.
-// This allows this file to see the consolidated AST and Bound Node definitions,
-// resolving the CS1503 compiler error.
-// =========================================================================================
-using CosmosDb.Query.Engine.Binder;
-
-// Use a clear alias for your ExecutionContext to resolve any potential namespace conflicts.
 using QueryExecutionContext = CosmosDb.Query.Engine.Executor.ExecutionContext;
+using MOS.Application.Interfaces.QueryEngine;
 
 namespace CosmosDb.Query.Engine
 {
-    public sealed class CosmosQueryClient : IDisposable
+    public sealed class CosmosQueryClient : IDisposable, ICosmosQueryClient 
     {
         private readonly CosmosClient _client;
         private readonly string _databaseId;
@@ -31,32 +27,58 @@ namespace CosmosDb.Query.Engine
             _databaseId = databaseId;
         }
 
-        public async Task<JToken> ExecuteQueryAsync(string sql)
+        public async Task<string> ExecuteQueryAsync(string sql)
         {
             var tokens = new Tokenizer(sql).GetAllTokens();
             var parser = new SqlParser(tokens);
-            var ast = parser.Parse();
+            var astBatch = parser.Parse();
 
             var binder = new Binder.Binder();
-            // This line will now compile correctly because the compiler understands
-            // that 'ast' (a SelectStatementNode) is a valid AstNode.
-            var logicalPlan = binder.Bind(ast);
+            var boundBatch = binder.Bind(astBatch);
 
-            var optimizer = new Optimizer.Optimizer();
-            var optimizedPlan = optimizer.Optimize(logicalPlan);
+            var finalOutput = new System.Text.StringBuilder();
+            int queryNumber = 1;
 
-            var context = new QueryExecutionContext(_client, _databaseId, ExecuteSubqueryInternal);
+            foreach (var logicalPlan in boundBatch.Queries)
+            {
+                if (queryNumber > 1)
+                {
+                    finalOutput.AppendLine();
+                    finalOutput.AppendLine("----------------------------------");
+                    finalOutput.AppendLine();
+                }
+                finalOutput.AppendLine($"-- Results for Query #{queryNumber++} --");
+                finalOutput.AppendLine();
 
-            var finalPlan = await PreprocessSubqueries(optimizedPlan, context);
+                try
+                {
+                    var optimizer = new Optimizer.Optimizer();
+                    var optimizedPlan = optimizer.Optimize(logicalPlan);
+                    var context = new QueryExecutionContext(_client, _databaseId, ExecuteSubqueryInternal);
+                    var finalPlan = await PreprocessSubqueries(optimizedPlan, context);
+                    var planBuilder = new PhysicalPlanBuilder();
+                    var physicalPlan = planBuilder.Build(finalPlan);
+                    var results = await physicalPlan.ExecuteAsync(context).ToListAsync();
 
-            var planBuilder = new PhysicalPlanBuilder();
-            var physicalPlan = planBuilder.Build(finalPlan);
+                    JToken singleResult;
+                    if (finalPlan.ForJson)
+                    {
+                        singleResult = JsonPathFormatter.Format(results);
+                    }
+                    else
+                    {
+                        singleResult = new JArray(results.Select(r => r.ToJToken()));
+                    }
 
-            var results = await physicalPlan.ExecuteAsync(context).ToListAsync();
-
-            if (finalPlan.ForJson) { return JsonPathFormatter.Format(results); }
-
-            return new JArray(results.Select(r => r.ToJToken()));
+                    finalOutput.AppendLine(singleResult.ToString(Formatting.Indented));
+                }
+                catch (Exception ex)
+                {
+                    finalOutput.AppendLine($"An error occurred executing this query: {ex.Message}");
+                    finalOutput.AppendLine(ex.StackTrace);
+                }
+            }
+            return finalOutput.ToString();
         }
 
         private async Task<BoundQuery> PreprocessSubqueries(BoundQuery query, QueryExecutionContext context)
@@ -71,7 +93,6 @@ namespace CosmosDb.Query.Engine
                     if (j is BoundArrayJoin aj) { outerAliases.Add(aj.IteratorAlias); }
                     if (j is BoundApplyNode an) { outerAliases.Add(an.SubquerySource.Alias); }
                 }
-
                 query.Where = await VisitAndPreprocessExpression(query.Where, context, outerAliases);
             }
             return query;

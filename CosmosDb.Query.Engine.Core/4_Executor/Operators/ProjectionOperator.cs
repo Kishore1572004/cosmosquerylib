@@ -2,6 +2,7 @@
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 
 namespace CosmosDb.Query.Engine.Executor.Operators
@@ -21,13 +22,17 @@ namespace CosmosDb.Query.Engine.Executor.Operators
                     var finalValues = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                     foreach (var kvp in row.Values)
                     {
-                        if (kvp.Value is JObject jObject)
+                        try
                         {
-                            foreach (var prop in jObject.Properties())
+                            if (kvp.Value is JObject jObject)
                             {
-                                finalValues.TryAdd(prop.Name, (prop.Value as JValue)?.Value ?? prop.Value);
+                                foreach (var prop in jObject.Properties())
+                                {
+                                    finalValues.TryAdd(prop.Name, (prop.Value as JValue)?.Value ?? prop.Value);
+                                }
                             }
                         }
+                        catch (Exception ex) { Console.WriteLine(ex.Message.ToString()); }
                     }
                     yield return new Row(finalValues);
                 }
